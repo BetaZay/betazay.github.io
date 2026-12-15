@@ -47,6 +47,8 @@ def verify(file):
     result = subprocess.run(
         ["gpgv", "--status-fd", "1", "--keyring", str(KEY), signature, str(file)],
         capture_output=True, text=True, check=True)
+    if re.search(r"^\[GNUPG:\] (EXPKEYSIG|EXPSIG|REVKEYSIG|KEYEXPIRED|SIGEXPIRED) ", result.stdout, re.M):
+        raise ValueError(f"Invalid or expired signature for {file}")
     records = [line.split() for line in result.stdout.splitlines()
                if line.startswith("[GNUPG:] VALIDSIG ")]
     if len(records) != 1 or records[0][-1] != FINGERPRINT:
@@ -98,9 +100,33 @@ def copy_snapshot(base, index):
     print(f"Verified {len(files)} files and the signed Windows feed.")
 
 
-# One-time cutover. Use the manifest verified against GitHub artifact 16847714798.
-if __name__ == "__main__":
+def prepare():
     SITE.mkdir(parents=True, exist_ok=False)
-    copy_snapshot(MIRROR, Path("bootstrap.json").read_bytes())
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print("changed=true", file=output)
+    manifest = SITE / "mirror-index.json"
+    for name in ("mirror-index.json", "mirror-index.json.asc"):
+        (SITE / name).write_bytes(download(SOURCE, name, 4 * MIB))
+    signed_at = verify(manifest)
+    index = manifest.read_bytes()
+    digest = hashlib.sha256(index).hexdigest()
+    try:
+        previous = json.loads(download(MIRROR, "mirror-state.json", 1024))
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        previous = {}
+    if signed_at < previous.get("signed_at", 0):
+        raise ValueError("Refusing a snapshot older than the last publication")
+    if previous.get("sha256") == digest:
+        print("The existing mirror is up to date.")
+        return False
+    copy_snapshot(SOURCE, index)
+    state = {"sha256": digest, "signed_at": signed_at}
+    (SITE / "mirror-state.json").write_text(json.dumps(state) + "\n", encoding="utf-8")
+    return True
+
+
+if __name__ == "__main__":
+    changed = prepare()
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"changed={str(changed).lower()}", file=output)
